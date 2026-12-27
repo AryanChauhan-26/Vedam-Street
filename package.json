@@ -32,6 +32,7 @@
     "fast-glob": "^3.3.3",
     "fastq": "^1.20.3",
     "fill-range": "^7.1.1",
+    "firebase": "^13.5.1",
     "fraction.js": "^4.3.7",
     "fsevents": "^2.3.3",
     "function-bind": "^1.1.2",
@@ -115,5 +116,10 @@
   "bugs": {
     "url": "https://github.com/AryanChauhan-26/Vedam-Street/issues"
   },
-  "homepage": "https://github.com/AryanChauhan-26/Vedam-Street#readme"
+  "homepage": "https://github.com/AryanChauhan-26/Vedam-Street#readme",
+  "allowScripts": {
+    "esbuild": true,
+    "@firebase/util@1.15.4": true,
+    "protobufjs@7.6.6": true
+  }
 }
