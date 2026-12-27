@@ -147,7 +147,8 @@ function renderAdmin() {
   const status = state.tournament.finished ? "Finished" : state.tournament.active ? "Running" : "Paused";
   const count = ApiClient.enabled ? (window.__serverTraderCount ?? state.traders.length) : state.traders.length;
   const mode = ApiClient.enabled ? "Multi-user server" : "Local browser mode";
-  $("#admin-state").textContent = `Status: ${status} · ${count} trader${count === 1 ? "" : "s"} · ${mode} · ends ${new Date(state.tournament.endsAt).toLocaleString()}`;
+  const round = state.tournament.round || 1;
+  $("#admin-state").textContent = `Status: ${status} · Round ${round}/3 · ${count} trader${count === 1 ? "" : "s"} · ${mode} · ends ${new Date(state.tournament.endsAt).toLocaleString()}`;
 }
 
 function openAdminInCurrentTab(message) {
@@ -169,7 +170,7 @@ function closeAdminLogin() {
   $("#admin-passcode").value = "";
 }
 
-function adminAccess(event) {
+async function adminAccess(event) {
   event.preventDefault();
   const passcode = $("#admin-passcode").value;
   if (passcode !== ADMIN_PASSCODE) {
@@ -178,6 +179,15 @@ function adminAccess(event) {
     return;
   }
   ApiClient.adminPasscode = passcode;
+  if (ApiClient.enabled) {
+    try {
+      await ApiClient.adminLogin(passcode);
+    } catch (error) {
+      $("#admin-login-error").textContent = error.message || "Server login failed.";
+      $("#admin-login-error").hidden = false;
+      return;
+    }
+  }
   closeAdminLogin();
   openAdminInCurrentTab();
 }

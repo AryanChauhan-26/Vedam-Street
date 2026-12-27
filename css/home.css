@@ -517,3 +517,172 @@ body.is-landing .footer {
   .hero-title { font-size: 58px; }
   .hero-bottom-skyline { opacity: 0.35; }
 }
+
+/* =====================================================================
+   Leaderboard — cinematic dark & gold theme (matches home page)
+   ===================================================================== */
+body.is-board {
+  background: #050608 !important;
+  color: #f8fafc;
+}
+body.is-board .ambient { display: none; }
+body.is-board .market-ticker { display: flex; }
+
+body.is-board .topbar {
+  background: rgba(6, 7, 10, 0.94);
+  border-bottom: 1px solid rgba(234, 179, 8, 0.25);
+  height: 68px;
+}
+body.is-board .brand { color: #f8fafc; }
+body.is-board .brand b { color: #f3c458; }
+body.is-board .brand-mark {
+  border-color: rgba(243, 196, 88, 0.8);
+  color: #f3c458;
+  box-shadow: 0 0 14px rgba(243, 196, 88, 0.25);
+}
+body.is-board .top-nav .nav-link { color: #cbd5e1; }
+body.is-board .top-nav .nav-link:hover { color: #ffffff; }
+body.is-board .top-nav .nav-link.active {
+  color: #f3c458;
+  border-bottom-color: #f3c458;
+}
+body.is-board .status-pill { color: #22c55e; }
+body.is-board .admin-btn {
+  border-color: rgba(243, 196, 88, 0.45);
+  background: rgba(243, 196, 88, 0.1);
+  color: #f3c458;
+}
+body.is-board .admin-btn:hover {
+  background: rgba(243, 196, 88, 0.18);
+  border-color: rgba(243, 196, 88, 0.7);
+}
+body.is-board .footer { display: none; }
+
+/* Page header */
+body.is-board .page-title-row h2 { color: #f8fafc; letter-spacing: -1px; }
+body.is-board .page-title-row .muted,
+body.is-board .section-heading .muted,
+body.is-board .muted { color: #9aa7b8; }
+body.is-board .eyebrow { color: #f3c458; }
+body.is-board .back-link { color: #8b98a8; }
+body.is-board .back-link:hover { color: #f3c458; }
+
+/* Panels — dark glass like the trading floor */
+body.is-board .panel {
+  background: linear-gradient(140deg, rgba(18, 27, 39, 0.96), rgba(13, 20, 29, 0.97));
+  border: 1px solid rgba(216, 174, 88, 0.16);
+  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.45);
+}
+body.is-board .panel-heading .micro-label { color: #f3c458; }
+
+/* Leaderboard table */
+body.is-board .leaderboard-panel th {
+  color: #8b98a8;
+  border-bottom: 1px solid rgba(216, 174, 88, 0.22);
+  font: 10px var(--mono);
+  letter-spacing: 1.2px;
+}
+body.is-board .leaderboard-panel td {
+  color: #dbe4ee;
+  border-bottom-color: var(--line);
+}
+body.is-board .leaderboard-panel tbody tr:hover { background: rgba(243, 196, 88, 0.05); }
+body.is-board .trader-cell { color: #f1f5f9; font-weight: 600; }
+body.is-board .rank-badge {
+  background: rgba(243, 196, 88, 0.1);
+  color: #f3c458;
+  border: 1px solid rgba(243, 196, 88, 0.25);
+}
+body.is-board .rank-1 { background: rgba(243, 196, 88, 0.28); color: #ffe9ad; }
+body.is-board .rank-2 { background: rgba(203, 213, 225, 0.14); color: #e2e8f0; }
+body.is-board .rank-3 { background: rgba(217, 119, 6, 0.22); color: #fdba74; }
+body.is-board .positive { color: #34d399 !important; }
+body.is-board .negative { color: #fb7185 !important; }
+
+body.is-board .empty-state { color: #8b98a8; }
+
+/* Import panel */
+body.is-board .import-panel h3 { color: #f1f5f9; }
+body.is-board .import-panel p { color: #8b98a8; }
+body.is-board .import-panel textarea {
+  background: #090f17;
+  color: #eef2f6;
+  border: 1px solid rgba(154, 172, 192, 0.18);
+}
+body.is-board .import-panel textarea:focus {
+  border-color: rgba(216, 174, 88, 0.65);
+  box-shadow: 0 0 0 3px rgba(216, 174, 88, 0.12);
+}
+body.is-board .import-panel textarea::placeholder { color: #586574; }
+
+/* Buttons */
+body.is-board .button-outline {
+  border-color: rgba(216, 174, 88, 0.45);
+  background: rgba(216, 174, 88, 0.08);
+  color: #f0c86c;
+}
+body.is-board .button-outline:hover:not(:disabled) {
+  background: rgba(216, 174, 88, 0.16);
+  border-color: rgba(216, 174, 88, 0.7);
+}
+body.is-board .button-gold {
+  background: linear-gradient(135deg, #eab308, #ca8a04);
+  color: #ffffff;
+}
+
+/* Leaderboard cinematic background — trading floor + skyline */
+body.is-board::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  background:
+    radial-gradient(ellipse 75% 45% at 50% -8%, rgba(243, 196, 88, 0.16), transparent 62%),
+    radial-gradient(ellipse 45% 38% at 88% 112%, rgba(41, 167, 165, 0.14), transparent 65%),
+    linear-gradient(180deg, rgba(5, 6, 8, 0.62) 0%, rgba(5, 6, 8, 0.4) 42%, rgba(5, 6, 8, 0.88) 100%),
+    url("../assets/hero-floor.jpg") center 26% / cover no-repeat;
+  filter: brightness(0.55) saturate(0.85) contrast(1.06);
+}
+body.is-board::after {
+  content: "";
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 46vh;
+  z-index: -1;
+  background: url("../assets/bull-skyline.jpg") right bottom / auto 175% no-repeat;
+  opacity: 0.5;
+  -webkit-mask-image: linear-gradient(to top, #000 25%, transparent 100%);
+  mask-image: linear-gradient(to top, #000 25%, transparent 100%);
+}
+
+/* Let the background breathe through the panels a little */
+body.is-board .panel {
+  background: linear-gradient(140deg, rgba(16, 24, 35, 0.9), rgba(11, 17, 25, 0.92));
+}
+
+/* About & FAQs — cinematic dark & gold theme */
+body.is-board .info-panel h3 { color: #f1f5f9; }
+body.is-board .info-panel .button { margin-top: 18px; }
+
+body.is-board .info-grid > div {
+  background: rgba(243, 196, 88, 0.05);
+  border: 1px solid rgba(216, 174, 88, 0.18);
+}
+body.is-board .info-grid strong { color: #f1f5f9; }
+body.is-board .info-grid span { color: #9aa7b8; }
+
+body.is-board .faq-list details { border-bottom-color: rgba(148, 163, 184, 0.14); }
+body.is-board .faq-list summary { color: #f1f5f9; }
+body.is-board .faq-list summary::after { color: #f3c458; }
+body.is-board .faq-list details p { color: #9aa7b8; }
+body.is-board .faq-list code {
+  background: rgba(243, 196, 88, 0.1);
+  color: #f0c86c;
+  border: 1px solid rgba(216, 174, 88, 0.25);
+  border-radius: 4px;
+  padding: 1px 5px;
+  font-family: var(--mono);
+  font-size: 11px;
+}

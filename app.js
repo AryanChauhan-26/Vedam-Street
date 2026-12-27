@@ -35,6 +35,7 @@ if (adminToken && localStorage.getItem(`${ADMIN_TAB_KEY}:${adminToken}`) === "1"
 }
 let state = readState();
 let activeTraderId = localStorage.getItem(STORAGE_KEY + "_activeTrader") || "";
+let authMode = "register";
 let activeCoin = "BTC";
 let activeSide = "buy";
 let selectedPercent = null;
@@ -103,6 +104,7 @@ function showScreen(name) {
   $$(".screen").forEach((section) => { section.hidden = section.id !== "screen-" + name; });
   document.body.classList.toggle("is-landing", name === "landing");
   document.body.classList.toggle("is-trading", name === "trading");
+  document.body.classList.toggle("is-board", name === "leaderboard" || name === "about" || name === "faqs");
   $$(".top-nav .nav-link").forEach((link) => {
     link.classList.toggle("active", link.dataset.screen === name);
   });
@@ -989,18 +991,19 @@ function renderTradingValues() {
   $("#cash-balance").textContent = money(trader.cash);
   $("#total-return").textContent = `${signedMoney(portfolio.profit)} (${portfolio.percent >= 0 ? "+" : ""}${portfolio.percent.toFixed(2)}%)`;
   $("#total-return").className = "mono " + (portfolio.profit >= 0 ? "positive" : "negative");
+  const eliminated = Boolean(trader.eliminated);
   const left = Math.max(0, TRADE_LIMIT - trader.tradeCount);
-  $("#trade-counter").textContent = `Trades left: ${left}/${TRADE_LIMIT}`;
+  $("#trade-counter").textContent = eliminated ? "ELIMINATED" : `Trades left: ${left}/${TRADE_LIMIT}`;
   const orderBody = $("#order-form-body");
   const doneCard = $("#trade-done-card");
-  if (orderBody) orderBody.hidden = left === 0;
-  if (doneCard) doneCard.hidden = left !== 0;
+  if (orderBody) orderBody.hidden = left === 0 || eliminated;
+  if (doneCard) doneCard.hidden = !(left === 0 || eliminated);
   // Hide duplicated holding/avg/PnL rows in Portfolio when Active Position card is visible
   const hasActive = Boolean(activePosition);
   if ($("#portfolio-holding-row")) $("#portfolio-holding-row").hidden = hasActive;
   if ($("#portfolio-avg-row")) $("#portfolio-avg-row").hidden = hasActive;
   if ($("#portfolio-pnl-row")) $("#portfolio-pnl-row").hidden = hasActive;
-  const locked = !state.tournament.active || state.tournament.finished || Date.now() >= state.tournament.endsAt || left === 0;
+  const locked = !state.tournament.active || state.tournament.finished || Date.now() >= state.tournament.endsAt || left === 0 || eliminated;
   $("#buy-button").disabled = locked || processingOrder || (!shortPos && trader.cash <= 0);
   $("#sell-action").textContent = "Sell";
   $("#sell-coin").textContent = activeCoin;
@@ -1012,7 +1015,9 @@ function renderTradingValues() {
   $$(".percent-buttons button").forEach((button) => { button.disabled = locked || processingOrder; });
   $("#ticket-reserve").hidden = true;
   $("#ticket-reserve").textContent = "";
-  $("#trade-limit-message").textContent = "Your 5 trades are done. The wolf has spoken.";
+  $("#trade-limit-message").textContent = eliminated
+    ? "You did not qualify for the next round. Better luck next time, wolf."
+    : "Your 5 trades are done. The wolf has spoken.";
   if (isSpotSell) {
     $("#available-balance").textContent = `${quantityFormat(holding.qty)} ${activeCoin}`;
   } else if (activeSide === "buy" && shortPos) {
@@ -1243,6 +1248,64 @@ async function registerTrader() {
   toast(`Welcome to the street, ${name}.`);
   showScreen("trading");
 }
+function setAuthMode(mode) {
+  authMode = mode === "login" ? "login" : "register";
+  const btn = $("#register-trader");
+  const toggle = $("#toggle-auth-mode");
+  const hint = $("#auth-mode-hint");
+  if (btn) btn.innerHTML = authMode === "login"
+    ? `Log in to the trading floor <span>→</span>`
+    : `Join the trading floor <span>→</span>`;
+  if (toggle) toggle.textContent = authMode === "login"
+    ? "New here? Register instead"
+    : "Already registered? Log in";
+  if (hint) hint.textContent = authMode === "login"
+    ? "Log in with your trader name and Vedam roll number to resume your account."
+    : "By joining, you agree to trade smart. Virtual USDT only.";
+  const teamInput = $("#team-name");
+  const teamLabel = document.querySelector('label[for="team-name"]');
+  if (teamInput) teamInput.hidden = authMode === "login";
+  if (teamLabel) teamLabel.hidden = authMode === "login";
+}
+
+async function loginTrader() {
+  const name = $("#trader-name").value.trim();
+  const team = $("#team-name").value.trim();
+  const roll = $("#roll-number").value.trim();
+  if (!name || !roll) { toast("Enter your trader name and roll number to log in.", "error"); return; }
+  if (ApiClient.enabled) {
+    const btn = $("#register-trader");
+    if (btn) btn.disabled = true;
+    try {
+      const res = await ApiClient.traderLogin({ name, team, roll });
+      applyServerStateSnapshot(res.state);
+      syncLocalTrader(res.trader);
+      activeTraderId = res.trader.id;
+      localStorage.setItem(STORAGE_KEY + "_activeTrader", activeTraderId);
+      saveState();
+      rebuildEngines();
+      toast(`Welcome back, ${res.trader.name}.`);
+      showScreen("trading");
+    } catch (error) {
+      toast(error.message || "Could not log in.", "error");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+    return;
+  }
+  const trader = state.traders.find((item) =>
+    item.name.toLocaleLowerCase() === name.toLocaleLowerCase() &&
+    String(item.roll || "").toLocaleLowerCase() === roll.toLocaleLowerCase()
+  );
+  if (!trader) { toast("No trader found with that name and roll number.", "error"); return; }
+  activeTraderId = trader.id;
+  localStorage.setItem(STORAGE_KEY + "_activeTrader", activeTraderId);
+  saveState();
+  rebuildEngines();
+  toast(`Welcome back, ${trader.name}.`);
+  showScreen("trading");
+}
+
 function setSide(side) {
   activeSide = side;
   $$(".order-tab").forEach((button) => button.classList.toggle("active", button.dataset.side === side));
@@ -1762,7 +1825,8 @@ function renderMarketTicker() {
 }
 function updateClock() {
   $("#countdown").textContent = formatCountdown();
-  const status = state.tournament.finished ? "TOURNAMENT ENDED" : state.tournament.active ? "TOURNAMENT LIVE" : "TOURNAMENT PAUSED";
+  const round = state.tournament.round || 1;
+  const status = state.tournament.finished ? "TOURNAMENT ENDED" : state.tournament.active ? `ROUND ${round}/3 LIVE` : "TOURNAMENT PAUSED";
   $("#tournament-status").textContent = status;
   if ($("#hc-days")) {
     const remaining = state.tournament.finished
@@ -1827,67 +1891,25 @@ function initChartFallback() {
 function initialize() {
   if (state.tournament.active && Date.now() >= state.tournament.endsAt) finishTournament();
   rebuildEngines();
+  const showLogin = () => {
+    setAuthMode("login");
+    showScreen("registration");
+  };
   $$("[data-screen]").forEach((button) => button.addEventListener("click", (event) => {
     event.preventDefault();
+    // Every "enter/join" path leads to the contestant login screen.
+    if (button.dataset.screen === "registration") { showLogin(); return; }
     showScreen(button.dataset.screen);
   }));
   const enterFloor = async () => {
-    if (getTrader()) {
-      showScreen("trading");
-      return;
-    }
-    const baseNum = (ApiClient.enabled ? (window.__serverTraderCount ?? state.traders.length) : state.traders.length) + 1;
-    const guestName = `Trader ${baseNum}`;
-    const guestTeam = "Vedam Street";
-    const guestRoll = `VS${String(baseNum).padStart(3, "0")}`;
-    if (ApiClient.enabled) {
-      try {
-        const res = await ApiClient.register({
-          name: `${guestName}-${Math.random().toString(36).slice(2, 5).toUpperCase()}`,
-          team: guestTeam,
-          roll: guestRoll
-        });
-        applyServerStateSnapshot(res.state);
-        syncLocalTrader(res.trader);
-        activeTraderId = res.trader.id;
-        localStorage.setItem(STORAGE_KEY + "_activeTrader", activeTraderId);
-        saveState();
-        rebuildEngines();
-        showScreen("trading");
-        toast(`Entered the trading floor as ${res.trader.name}.`);
-        return;
-      } catch (_) {}
-    }
-    let uniqueName = guestName;
-    let suffix = baseNum;
-    while (state.traders.some((t) => t.name.toLocaleLowerCase() === uniqueName.toLocaleLowerCase())) {
-      suffix += 1;
-      uniqueName = `Trader ${suffix}`;
-    }
-    const trader = {
-      id: randomId(),
-      name: uniqueName,
-      team: guestTeam,
-      roll: guestRoll,
-      cash: STARTING_CASH,
-      tradeCount: 0,
-      holdings: Object.fromEntries(Object.keys(COINS).map((coin) => [coin, { qty: 0, costBasis: 0 }])),
-      shorts: {},
-      protections: {},
-      history: [],
-      createdAt: Date.now()
-    };
-    state.traders.push(trader);
-    activeTraderId = trader.id;
-    localStorage.setItem(STORAGE_KEY + "_activeTrader", activeTraderId);
-    saveState();
-    rebuildEngines();
-    showScreen("trading");
-    toast(`Welcome to the trading floor, ${trader.name}.`);
+    // Entering the tournament always means signing in with name + roll number.
+    showLogin();
   };
   $("#enter-street")?.addEventListener("click", enterFloor);
   $("#home-join-btn")?.addEventListener("click", enterFloor);
-  $("#register-trader").addEventListener("click", registerTrader);
+  $("#login-btn")?.addEventListener("click", showLogin);
+  $("#register-trader").addEventListener("click", () => (authMode === "login" ? loginTrader() : registerTrader()));
+  $("#toggle-auth-mode")?.addEventListener("click", () => setAuthMode(authMode === "login" ? "register" : "login"));
   $("#admin-access").addEventListener("click", openAdminLogin);
   $("#admin-login-form").addEventListener("submit", adminAccess);
   $("#cancel-admin-login").addEventListener("click", closeAdminLogin);
@@ -2035,9 +2057,8 @@ function initialize() {
   if (!state.tournament.finished) startMarketFeed();
   updateClock();
   initChartFallback();
-  if (state.tournament.finished) showScreen("winner");
-  else if (isAdminTab) showScreen("admin");
-  else if (getTrader()) showScreen("trading");
-  else showScreen($("#screen-landing") ? "landing" : "registration");
+  // Always land on the home page when the site is opened.
+  if (isAdminTab) showScreen("admin");
+  else showScreen("landing");
 }
 initialize();
