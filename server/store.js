@@ -3,14 +3,17 @@
 const fs = require("fs");
 const path = require("path");
 const { COINS, getLatestPrices } = require("./market");
+const db = require("./db");
 
 const STARTING_CASH = 10000;
 const TRADE_LIMIT = 5;
 const FEE_RATE = 0.001;
+const TOTAL_ROUNDS = 3;
+const ROUND_QUALIFIERS = { 1: 8, 2: 4 }; // round -> spots awarded to next round
 const ADMIN_PASSCODE = process.env.ADMIN_PASSCODE || "1234";
 
 const DATA_DIR = path.join(__dirname, "..", "data");
-const STATE_FILE = path.join(DATA_DIR, "tournament-state.json");
+const STATE_FILE = path.join(DATA_DIR, "tournament-state.json"); // legacy, kept for reference
 
 function randomId(prefix = "trader") {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 9)}`;
@@ -25,7 +28,7 @@ function defaultState() {
   const now = Date.now();
   return {
     config: { durationMinutes, seed: "12345" },
-    tournament: { startedAt: now, endsAt: now + durationMinutes * 60000, active: true, finished: false },
+    tournament: { startedAt: now, endsAt: now + durationMinutes * 60000, active: true, finished: false, round: 1 },
     traders: [],
     results: []
   };
@@ -41,6 +44,7 @@ function ensureTraderShape(trader) {
   if (!Array.isArray(trader.history)) trader.history = [];
   if (typeof trader.cash !== "number" || !Number.isFinite(trader.cash)) trader.cash = STARTING_CASH;
   if (typeof trader.tradeCount !== "number" || !Number.isFinite(trader.tradeCount)) trader.tradeCount = 0;
+  if (typeof trader.eliminated !== "boolean") trader.eliminated = false;
   return trader;
 }
 
@@ -53,15 +57,17 @@ class TournamentStore {
 
   load() {
     try {
-      if (fs.existsSync(STATE_FILE)) {
-        const parsed = JSON.parse(fs.readFileSync(STATE_FILE, "utf8"));
-        if (parsed?.config && parsed?.tournament && Array.isArray(parsed.traders) && Array.isArray(parsed.results)) {
-          parsed.traders.forEach(ensureTraderShape);
-          return parsed;
-        }
+      const config = db.loadMeta("config");
+      const tournament = db.loadMeta("tournament");
+      if (config && tournament) {
+        const traders = db.loadTraders();
+        const results = db.loadResults();
+        traders.forEach(ensureTraderShape);
+        if (!tournament.round) tournament.round = 1;
+        return { config, tournament, traders, results };
       }
     } catch (error) {
-      console.error("[store] Could not load state file, starting fresh:", error.message);
+      console.error("[store] Could not load state from database, starting fresh:", error.message);
     }
     return defaultState();
   }
@@ -79,22 +85,77 @@ class TournamentStore {
     if (!this.dirty) return;
     this.dirty = false;
     try {
-      fs.mkdirSync(DATA_DIR, { recursive: true });
-      const tmp = `${STATE_FILE}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(this.state), "utf8");
-      fs.renameSync(tmp, STATE_FILE);
+      const database = db.getDb();
+      database.exec("BEGIN");
+      try {
+        for (const trader of this.state.traders) {
+          db.saveTrader(trader);
+        }
+        for (const result of this.state.results) {
+          db.saveResult(result);
+        }
+        db.saveMeta("config", this.state.config);
+        db.saveMeta("tournament", this.state.tournament);
+        database.exec("COMMIT");
+      } catch (error) {
+        database.exec("ROLLBACK");
+        throw error;
+      }
     } catch (error) {
-      console.error("[store] Could not save state file:", error.message);
+      console.error("[store] Could not save state to database:", error.message);
     }
   }
 
   checkAutoFinish() {
-    if (this.state.tournament.active && !this.state.tournament.finished && Date.now() >= this.state.tournament.endsAt) {
+    if (!(this.state.tournament.active && !this.state.tournament.finished && Date.now() >= this.state.tournament.endsAt)) return;
+    try {
+      const round = this.state.tournament.round || 1;
+      if (round < TOTAL_ROUNDS) {
+        this.advanceRound();
+        return;
+      }
       this.state.tournament.active = false;
       this.state.tournament.finished = true;
       this.saveResultsInternal();
       this.scheduleSave();
+    } catch (error) {
+      // Never let round-transition logic take down request handling.
+      console.error("[store] checkAutoFinish failed:", error);
     }
+  }
+
+  advanceRound() {
+    const round = this.state.tournament.round || 1;
+    const spots = ROUND_QUALIFIERS[round] || 4;
+    const prices = getLatestPrices();
+    const contenders = this.state.traders
+      .filter((trader) => !trader.eliminated)
+      .map((trader) => ({ trader, score: this.scoreTrader(trader, prices) }))
+      .sort((a, b) => Number(b.score.profitPct) - Number(a.score.profitPct));
+    const qualifiers = new Set(contenders.slice(0, spots).map((entry) => entry.trader.id));
+
+    this.state.traders.forEach((trader) => {
+      if (trader.eliminated) return;
+      if (qualifiers.has(trader.id)) {
+        trader.cash = STARTING_CASH;
+        trader.tradeCount = 0;
+        trader.holdings = emptyHoldings();
+        trader.shorts = {};
+        trader.protections = {};
+        trader.history = [];
+      } else {
+        trader.eliminated = true;
+      }
+    });
+
+    const now = Date.now();
+    this.state.tournament.round = round + 1;
+    this.state.tournament.startedAt = now;
+    this.state.tournament.endsAt = now + this.state.config.durationMinutes * 60000;
+    this.state.tournament.active = true;
+    this.state.tournament.finished = false;
+    this.scheduleSave();
+    console.log(`[store] Round ${round} ended. ${qualifiers.size} trader(s) advanced to round ${round + 1}.`);
   }
 
   getPrices(clientPrices) {
@@ -173,7 +234,9 @@ class TournamentStore {
     const prices = getLatestPrices();
     const scores = new Map(this.state.results.map((r) => [r.id || `${r.name}:${r.team}:${r.roll}`, r]));
     if (!this.state.tournament.finished) {
-      this.state.traders.forEach((trader) => scores.set(trader.id, this.scoreTrader(trader, prices)));
+      this.state.traders.forEach((trader) => {
+        if (!trader.eliminated) scores.set(trader.id, this.scoreTrader(trader, prices));
+      });
     }
     return [...scores.values()].sort((a, b) => Number(b.profitPct) - Number(a.profitPct));
   }
@@ -206,6 +269,7 @@ class TournamentStore {
       shorts: {},
       protections: {},
       history: [],
+      eliminated: this.state.tournament.round > 1 || this.state.tournament.finished === true,
       createdAt: Date.now()
     });
     this.state.traders.push(trader);
@@ -213,10 +277,21 @@ class TournamentStore {
     return trader;
   }
 
+  findTraderByCredentials({ name, roll }) {
+    const cleanName = String(name || "").trim().toLocaleLowerCase();
+    const cleanRoll = String(roll || "").trim().toLocaleLowerCase();
+    if (!cleanName || !cleanRoll) return null;
+    return this.state.traders.find((t) =>
+      t.name.toLocaleLowerCase() === cleanName &&
+      String(t.roll || "").toLocaleLowerCase() === cleanRoll
+    ) || null;
+  }
+
   executeTrade(traderId, payload) {
     this.checkAutoFinish();
     const trader = this.getTrader(traderId);
     if (!trader) throw new Error("Trader account was not found.");
+    if (trader.eliminated) throw new Error("You have been eliminated from the tournament.");
 
     const intent = payload || {};
     const coin = COINS[intent.coin] ? intent.coin : null;
@@ -354,6 +429,7 @@ class TournamentStore {
   updateProtection(traderId, { coin, stopLoss, takeProfit, cancel }) {
     const trader = this.getTrader(traderId);
     if (!trader) throw new Error("Trader account was not found.");
+    if (trader.eliminated) throw new Error("You have been eliminated from the tournament.");
     if (!COINS[coin]) throw new Error("Invalid coin.");
     if (cancel) {
       delete trader.protections[coin];
@@ -414,7 +490,7 @@ class TournamentStore {
       if (!seed) throw new Error("Market seed cannot be empty.");
       this.state.config.durationMinutes = duration;
       this.state.config.seed = seed;
-      this.state.tournament = { startedAt: now, endsAt: now + duration * 60000, active: true, finished: false };
+      this.state.tournament = { startedAt: now, endsAt: now + duration * 60000, active: true, finished: false, round: 1 };
       this.state.traders.forEach((trader) => {
         trader.cash = STARTING_CASH;
         trader.tradeCount = 0;
@@ -422,8 +498,10 @@ class TournamentStore {
         trader.shorts = {};
         trader.protections = {};
         trader.history = [];
+        trader.eliminated = false;
       });
       this.state.results = [];
+      db.clearResults();
       this.scheduleSave();
       return this.getPublicState();
     }
@@ -434,10 +512,11 @@ class TournamentStore {
       }
       this.state = {
         config: { durationMinutes: duration, seed: seed || "12345" },
-        tournament: { startedAt: now, endsAt: now + duration * 60000, active: true, finished: false },
+        tournament: { startedAt: now, endsAt: now + duration * 60000, active: true, finished: false, round: 1 },
         traders: [],
         results: []
       };
+      db.deleteAllTradersAndResults();
       this.scheduleSave();
       return this.getPublicState();
     }

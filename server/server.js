@@ -1,215 +1,238 @@
 "use strict";
 
-const http = require("http");
-const fs = require("fs");
+const express = require("express");
 const path = require("path");
 const os = require("os");
 const { getCandles, warmCache } = require("./market");
 const { TournamentStore } = require("./store");
+const auth = require("./auth");
+const db = require("./db");
 
 const PORT = Number(process.env.PORT) || 8000;
 const HOST = process.env.HOST || "0.0.0.0";
 const ROOT_DIR = path.resolve(__dirname, "..");
-const MAX_BODY_BYTES = 1024 * 512; // 512 KB
 
-const MIME_TYPES = {
-  ".html": "text/html; charset=utf-8",
-  ".css": "text/css; charset=utf-8",
-  ".js": "application/javascript; charset=utf-8",
-  ".json": "application/json; charset=utf-8",
-  ".svg": "image/svg+xml",
-  ".png": "image/png",
-  ".jpg": "image/jpeg",
-  ".ico": "image/x-icon",
-  ".txt": "text/plain; charset=utf-8"
-};
+const app = express();
+app.disable("x-powered-by");
+app.use(express.json({ limit: "512kb" }));
+
+// Security headers
+app.use((req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("Referrer-Policy", "same-origin");
+  res.setHeader("Cache-Control", "no-store");
+  next();
+});
 
 const store = new TournamentStore();
 
-function sendJson(res, status, data) {
-  const body = JSON.stringify(data);
-  res.writeHead(status, {
-    "Content-Type": "application/json; charset=utf-8",
-    "Cache-Control": "no-store",
-    "X-Content-Type-Options": "nosniff"
-  });
-  res.end(body);
+function asyncRoute(fn) {
+  return (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 }
 
-function readJsonBody(req) {
-  return new Promise((resolve, reject) => {
-    let size = 0;
-    const chunks = [];
-    req.on("data", (chunk) => {
-      size += chunk.length;
-      if (size > MAX_BODY_BYTES) {
-        req.destroy();
-        reject(Object.assign(new Error("Request payload too large."), { status: 413 }));
-        return;
-      }
-      chunks.push(chunk);
-    });
-    req.on("end", () => {
-      if (!chunks.length) { resolve({}); return; }
-      try {
-        resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")));
-      } catch (_) {
-        reject(Object.assign(new Error("Invalid JSON body."), { status: 400 }));
-      }
-    });
-    req.on("error", reject);
-  });
+function fail(res, status, message) {
+  res.status(status).json({ error: message });
 }
 
-function serveStatic(req, res, pathname) {
-  const rel = pathname === "/" ? "index.html" : decodeURIComponent(pathname).replace(/^\/+/, "");
-  // Block access to server internals, data files, node_modules, and hidden files
-  if (rel.startsWith("server/") || rel.startsWith("data/") || rel.startsWith("node_modules/") || rel.startsWith(".")) {
-    sendJson(res, 403, { error: "Forbidden" });
-    return;
+// ---------- Auth ----------
+
+app.post("/api/auth/admin/login", (req, res) => {
+  const ip = req.ip || req.socket.remoteAddress || "unknown";
+  if (auth.loginRateLimited(ip)) {
+    return fail(res, 429, "Too many login attempts. Try again in a few minutes.");
   }
-  const filePath = path.resolve(ROOT_DIR, rel);
-  if (!filePath.startsWith(ROOT_DIR + path.sep) && filePath !== path.join(ROOT_DIR, "index.html")) {
-    sendJson(res, 403, { error: "Forbidden" });
-    return;
+  const passcode = String(req.body?.passcode || "");
+  if (passcode !== auth.ADMIN_PASSCODE) {
+    return fail(res, 401, "Incorrect admin passcode.");
   }
-  fs.stat(filePath, (err, stat) => {
-    if (err || !stat.isFile()) {
-      sendJson(res, 404, { error: "Not found" });
-      return;
-    }
-    const ext = path.extname(filePath).toLowerCase();
-    const contentType = MIME_TYPES[ext] || "application/octet-stream";
-    const cacheControl = ext === ".html" ? "no-cache" : "public, max-age=300";
-    res.writeHead(200, {
-      "Content-Type": contentType,
-      "Content-Length": stat.size,
-      "Cache-Control": cacheControl,
-      "X-Content-Type-Options": "nosniff"
-    });
-    if (req.method === "HEAD") {
-      res.end();
-      return;
-    }
-    fs.createReadStream(filePath).pipe(res);
-  });
+  const session = auth.issueAdminToken();
+  res.json({ token: session.token, expiresAt: session.expiresAt });
+});
+
+app.post("/api/auth/trader/login", (req, res) => {
+  const ip = `trader:${req.ip || req.socket.remoteAddress || "unknown"}`;
+  if (auth.loginRateLimited(ip)) {
+    return fail(res, 429, "Too many login attempts. Try again in a few minutes.");
+  }
+  const trader = store.findTraderByCredentials(req.body || {});
+  if (!trader) {
+    return fail(res, 401, "Invalid trader name or roll number.");
+  }
+  store.flushSync(); // ensure the trader row exists before binding a token
+  const accessToken = auth.issueTraderToken(trader.id);
+  res.json({ trader, accessToken, state: store.getPublicState() });
+});
+
+app.get("/api/auth/admin/verify", (req, res) => {
+  const token = auth.extractBearer(req);
+  if (token && auth.verifyJwt(token)) {
+    return res.json({ ok: true, role: "admin" });
+  }
+  fail(res, 401, "Not authenticated.");
+});
+
+function requireAdmin(req, res, next) {
+  if (auth.isAdminRequest(req, req.body || {})) return next();
+  fail(res, 401, "Admin authentication required.");
 }
 
-async function handleApi(req, res, url) {
-  const pathname = url.pathname;
-  const method = req.method;
-
-  if (method === "GET" && pathname === "/api/health") {
-    sendJson(res, 200, {
-      ok: true,
-      uptime: Math.floor(process.uptime()),
-      traders: store.state.traders.length,
-      active: store.state.tournament.active,
-      finished: store.state.tournament.finished
-    });
-    return;
+function requireTrader(req, res, next) {
+  const traderId = req.params.traderId || req.params.id || req.body?.traderId;
+  const token = req.get("x-trader-token") || req.body?.token;
+  if (!traderId || !auth.verifyTraderToken(String(traderId), token)) {
+    return fail(res, 401, "Trader authentication required.");
   }
+  next();
+}
 
-  if (method === "GET" && pathname === "/api/state") {
-    sendJson(res, 200, store.getPublicState());
-    return;
+// ---------- Public API ----------
+
+app.get("/api/health", (req, res) => {
+  res.json({
+    ok: true,
+    uptime: Math.floor(process.uptime()),
+    traders: store.state.traders.length,
+    active: store.state.tournament.active,
+    finished: store.state.tournament.finished
+  });
+});
+
+app.get("/api/state", (req, res) => {
+  res.json(store.getPublicState());
+});
+
+app.get("/api/leaderboard", (req, res) => {
+  res.json({ leaderboard: store.getLeaderboard(), tournament: store.state.tournament });
+});
+
+app.get("/api/candles", asyncRoute(async (req, res) => {
+  const coin = String(req.query.coin || "BTC").toUpperCase();
+  const resolution = String(req.query.resolution || "1m");
+  const data = await getCandles(coin, resolution, {
+    seed: store.state.config.seed,
+    startedAt: store.state.tournament.startedAt
+  });
+  res.json(data);
+}));
+
+// ---------- Trader API ----------
+
+app.post("/api/register", (req, res) => {
+  try {
+    const trader = store.registerTrader(req.body || {});
+    store.flushSync(); // ensure the trader row exists before binding a token
+    const accessToken = auth.issueTraderToken(trader.id);
+    res.status(201).json({ trader, accessToken, state: store.getPublicState() });
+  } catch (error) {
+    fail(res, 400, error.message);
   }
+});
 
-  if (method === "GET" && pathname === "/api/leaderboard") {
-    sendJson(res, 200, { leaderboard: store.getLeaderboard(), tournament: store.state.tournament });
-    return;
+app.get("/api/trader/:id", requireTrader, (req, res) => {
+  const trader = store.getTrader(req.params.id);
+  if (!trader) return fail(res, 404, "Trader not found");
+  res.json({ trader, state: store.getPublicState() });
+});
+
+app.post("/api/trade", requireTrader, (req, res) => {
+  try {
+    const result = store.executeTrade(req.body.traderId, req.body);
+    res.json({ ...result, state: store.getPublicState() });
+  } catch (error) {
+    fail(res, 400, error.message);
   }
+});
 
-  if (method === "GET" && pathname === "/api/candles") {
-    const coin = (url.searchParams.get("coin") || "BTC").toUpperCase();
-    const resolution = url.searchParams.get("resolution") || "1m";
-    const data = await getCandles(coin, resolution, {
-      seed: store.state.config.seed,
-      startedAt: store.state.tournament.startedAt
-    });
-    sendJson(res, 200, data);
-    return;
+app.post("/api/protection", requireTrader, (req, res) => {
+  try {
+    const result = store.updateProtection(req.body.traderId, req.body);
+    res.json(result);
+  } catch (error) {
+    fail(res, 400, error.message);
   }
+});
 
-  if (method === "POST" && pathname === "/api/register") {
-    const body = await readJsonBody(req);
-    const trader = store.registerTrader(body);
-    sendJson(res, 201, { trader, state: store.getPublicState() });
-    return;
+// ---------- Admin API ----------
+
+app.post("/api/admin/:action", requireAdmin, asyncRoute(async (req, res) => {
+  const action = req.params.action;
+  if (!["start", "stop", "restart", "reset"].includes(action)) {
+    return fail(res, 404, "Unknown admin action.");
   }
-
-  const traderMatch = pathname.match(/^\/api\/trader\/([^/]+)$/);
-  if (method === "GET" && traderMatch) {
-    const id = decodeURIComponent(traderMatch[1]);
-    const trader = store.getTrader(id);
-    if (!trader) {
-      sendJson(res, 404, { error: "Trader not found" });
-      return;
+  try {
+    const body = { ...(req.body || {}) };
+    // JWT-authenticated requests carry no passcode; satisfy the store's legacy check.
+    if (String(body.passcode || "") !== auth.ADMIN_PASSCODE && auth.verifyJwt(auth.extractBearer(req))) {
+      body.passcode = auth.ADMIN_PASSCODE;
     }
-    sendJson(res, 200, { trader, state: store.getPublicState() });
-    return;
-  }
-
-  if (method === "POST" && pathname === "/api/trade") {
-    const body = await readJsonBody(req);
-    const result = store.executeTrade(body.traderId, body);
-    sendJson(res, 200, { ...result, state: store.getPublicState() });
-    return;
-  }
-
-  if (method === "POST" && pathname === "/api/protection") {
-    const body = await readJsonBody(req);
-    const result = store.updateProtection(body.traderId, body);
-    sendJson(res, 200, result);
-    return;
-  }
-
-  const adminMatch = pathname.match(/^\/api\/admin\/(start|stop|restart|reset)$/);
-  if (method === "POST" && adminMatch) {
-    const body = await readJsonBody(req);
-    const nextState = store.adminAction(adminMatch[1], body);
-    if (adminMatch[1] === "restart" || adminMatch[1] === "reset" || adminMatch[1] === "start") {
+    const nextState = store.adminAction(action, body);
+    if (action !== "stop") {
       warmCache({ seed: nextState.config.seed, startedAt: nextState.tournament.startedAt }).catch(() => {});
     }
-    sendJson(res, 200, { state: nextState });
-    return;
-  }
-
-  if (method === "POST" && pathname === "/api/results/import") {
-    const body = await readJsonBody(req);
-    const result = store.mergeResults(body.rows);
-    sendJson(res, 200, result);
-    return;
-  }
-
-  sendJson(res, 404, { error: "API route not found" });
-}
-
-const server = http.createServer(async (req, res) => {
-  try {
-    const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
-    if (url.pathname.startsWith("/api/")) {
-      await handleApi(req, res, url);
-      return;
-    }
-    if (req.method !== "GET" && req.method !== "HEAD") {
-      sendJson(res, 405, { error: "Method not allowed" });
-      return;
-    }
-    serveStatic(req, res, url.pathname);
+    res.json({ state: nextState });
   } catch (error) {
-    const status = error.status || 400;
-    if (!res.headersSent) {
-      sendJson(res, status, { error: error.message || "Unexpected server error" });
-    } else {
-      res.end();
-    }
+    fail(res, 400, error.message);
   }
+}));
+
+app.post("/api/results/import", requireAdmin, (req, res) => {
+  try {
+    const result = store.mergeResults(req.body?.rows);
+    res.json(result);
+  } catch (error) {
+    fail(res, 400, error.message);
+  }
+});
+
+// ---------- Static files ----------
+
+const BLOCKED_PREFIXES = ["server/", "data/", "node_modules/", ".git/"];
+
+app.use((req, res, next) => {
+  if (req.method !== "GET" && req.method !== "HEAD") {
+    return fail(res, 405, "Method not allowed");
+  }
+  const rel = req.path === "/" ? "index.html" : decodeURIComponent(req.path).replace(/^\/+/, "");
+  if (BLOCKED_PREFIXES.some((prefix) => rel.startsWith(prefix)) || rel.startsWith(".")) {
+    return fail(res, 403, "Forbidden");
+  }
+  const filePath = path.resolve(ROOT_DIR, rel);
+  if (!filePath.startsWith(ROOT_DIR + path.sep)) {
+    return fail(res, 403, "Forbidden");
+  }
+  res.sendFile(filePath, {
+    headers: {
+      "Cache-Control": path.extname(filePath) === ".html" ? "no-cache" : "public, max-age=300"
+    }
+  }, (error) => {
+    if (error && !res.headersSent) fail(res, 404, "Not found");
+  });
+});
+
+// ---------- Error handler ----------
+
+app.use((error, req, res, next) => {
+  if (res.headersSent) return next(error);
+  const status = error.type === "entity.parse.failed" ? 400 : (error.status || 500);
+  fail(res, status, status === 500 ? "Unexpected server error" : error.message);
+});
+
+const server = app.listen(PORT, HOST, () => {
+  console.log(`Wolf of the Vedam Street server running:`);
+  console.log(`  Local:   http://127.0.0.1:${PORT}`);
+  getLanAddresses().forEach((addr) => console.log(`  Network: ${addr}`));
+  warmCache({ seed: store.state.config.seed, startedAt: store.state.tournament.startedAt }).catch(() => {});
+  setInterval(() => {
+    if (!store.state.tournament.finished) {
+      warmCache({ seed: store.state.config.seed, startedAt: store.state.tournament.startedAt }).catch(() => {});
+    }
+  }, 15000).unref();
 });
 
 server.keepAliveTimeout = 65000;
 server.headersTimeout = 66000;
-server.maxConnections = 500;
+server.maxConnections = 1000;
 
 function getLanAddresses() {
   const urls = [];
@@ -224,25 +247,28 @@ function getLanAddresses() {
   return urls;
 }
 
+// Never let a stray async error kill the tournament mid-event.
+process.on("unhandledRejection", (reason) => {
+  console.error("[server] Unhandled rejection:", reason);
+});
+process.on("uncaughtException", (error) => {
+  console.error("[server] Uncaught exception (staying alive):", error);
+});
+
+server.on("clientError", (error, socket) => {
+  // Bad requests from clients shouldn't take the server down.
+  try { socket.destroy(); } catch (_) {}
+});
+
 function shutdown() {
   console.log("\n[server] Shutting down gracefully...");
   store.flushSync();
-  server.close(() => process.exit(0));
+  server.close(() => {
+    db.close();
+    process.exit(0);
+  });
   setTimeout(() => process.exit(0), 2000).unref();
 }
 
 process.on("SIGINT", shutdown);
 process.on("SIGTERM", shutdown);
-
-server.listen(PORT, HOST, () => {
-  console.log(`Wolf of the Vedam Street server running:`);
-  console.log(`  Local:   http://127.0.0.1:${PORT}`);
-  getLanAddresses().forEach((addr) => console.log(`  Network: ${addr}`));
-  warmCache({ seed: store.state.config.seed, startedAt: store.state.tournament.startedAt }).catch(() => {});
-  // Keep market cache warm in the background for all 100+ contestants
-  setInterval(() => {
-    if (!store.state.tournament.finished) {
-      warmCache({ seed: store.state.config.seed, startedAt: store.state.tournament.startedAt }).catch(() => {});
-    }
-  }, 15000).unref();
-});
