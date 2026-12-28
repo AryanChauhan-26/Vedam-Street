@@ -149,6 +149,203 @@ function renderAdmin() {
   const mode = ApiClient.enabled ? "Multi-user server" : "Local browser mode";
   const round = state.tournament.round || 1;
   $("#admin-state").textContent = `Status: ${status} · Round ${round}/3 · ${count} trader${count === 1 ? "" : "s"} · ${mode} · ends ${new Date(state.tournament.endsAt).toLocaleString()}`;
+  if (ApiClient.enabled && ApiClient.adminToken) {
+    loadAdminStudents();
+  }
+}
+
+let adminLbTimer = null;
+let adminLbInFlight = false;
+let adminLbLoadedOnce = false;
+const ADMIN_LB_INTERVAL_MS = 5000;
+
+function isAdminScreenVisible() {
+  const screen = $("#screen-admin");
+  return Boolean(screen && !screen.hidden && !document.hidden);
+}
+
+function updateAdminLeaderboardDom(payload) {
+  const body = $("#admin-lb-body");
+  const empty = $("#admin-lb-empty");
+  const statusEl = $("#admin-lb-status");
+  const updatedEl = $("#admin-lb-updated");
+  const errEl = $("#admin-lb-error");
+  if (!body) return;
+
+  const list = Array.isArray(payload?.leaderboard) ? payload.leaderboard : [];
+  if (errEl) {
+    errEl.hidden = true;
+    errEl.textContent = "";
+  }
+  if (statusEl) statusEl.textContent = `Live · ${list.length} participant${list.length === 1 ? "" : "s"}`;
+  if (updatedEl && payload?.updatedAt) {
+    updatedEl.textContent = `Last updated: ${new Date(payload.updatedAt).toLocaleTimeString()}`;
+  }
+  if (empty) {
+    empty.hidden = list.length > 0;
+    if (!list.length) empty.textContent = "No participants yet.";
+  }
+
+  // Smooth in-place reconciliation avoids flickering on 5s refreshes.
+  const rowsHtml = list.map((entry) => {
+    const rank = Number(entry.rank) || 0;
+    const rankClass = rank >= 1 && rank <= 3 ? ` rank-${rank}` : "";
+    const profitClass = Number(entry.profit) >= 0 ? "positive" : "negative";
+    const tradeLimit = Number(entry.tradeLimit) || TRADE_LIMIT;
+    return `<tr>
+      <td><span class="rank-badge${rankClass}">${rank}</span></td>
+      <td class="trader-cell">${escapeHtml(entry.name)}</td>
+      <td>${escapeHtml(entry.team || "Solo")}</td>
+      <td class="mono">${escapeHtml(entry.rollNormalized || entry.roll || "—")}</td>
+      <td class="mono">${money(entry.cashBalance)}</td>
+      <td class="mono">${money(entry.portfolioValue)}</td>
+      <td class="mono ${profitClass}">${signedMoney(entry.profit)}</td>
+      <td class="mono ${profitClass}">${Number(entry.profitPct || 0).toFixed(2)}%</td>
+      <td class="mono">${Number(entry.tradesUsed) || 0}/${tradeLimit}</td>
+    </tr>`;
+  }).join("");
+
+  if (body.innerHTML !== rowsHtml) {
+    body.innerHTML = rowsHtml;
+  }
+}
+
+async function fetchAdminLeaderboardOnce() {
+  if (!ApiClient.enabled || !ApiClient.adminToken) return;
+  if (adminLbInFlight || !isAdminScreenVisible()) return;
+  adminLbInFlight = true;
+  const statusEl = $("#admin-lb-status");
+  const errEl = $("#admin-lb-error");
+  if (!adminLbLoadedOnce && statusEl) statusEl.textContent = "Loading…";
+  try {
+    const data = await ApiClient.getAdminLeaderboard();
+    adminLbLoadedOnce = true;
+    updateAdminLeaderboardDom(data);
+  } catch (error) {
+    if (statusEl) statusEl.textContent = "Connection issue";
+    if (errEl) {
+      errEl.hidden = false;
+      errEl.textContent = error.message || "Could not refresh leaderboard. Will retry in 5s.";
+    }
+  } finally {
+    adminLbInFlight = false;
+  }
+}
+
+function startAdminLeaderboardPolling() {
+  if (!ApiClient.enabled || !ApiClient.adminToken) return;
+  fetchAdminLeaderboardOnce();
+  if (adminLbTimer) return;
+  adminLbTimer = setInterval(() => {
+    if (!isAdminScreenVisible()) return;
+    fetchAdminLeaderboardOnce();
+  }, ADMIN_LB_INTERVAL_MS);
+}
+
+function stopAdminLeaderboardPolling() {
+  if (adminLbTimer) {
+    clearInterval(adminLbTimer);
+    adminLbTimer = null;
+  }
+}
+
+if (typeof document !== "undefined") {
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && isAdminScreenVisible() && ApiClient.adminToken) {
+      fetchAdminLeaderboardOnce();
+    }
+  });
+}
+
+async function loadAdminStudents() {
+  const body = $("#admin-students-body");
+  const empty = $("#admin-students-empty");
+  if (!body || !ApiClient.enabled) return;
+  try {
+    const res = await ApiClient.listStudents();
+    const students = Array.isArray(res?.students) ? res.students : [];
+    if (empty) empty.hidden = students.length > 0;
+    body.innerHTML = students.map((s) => {
+      const profitClass = Number(s.profit) >= 0 ? "positive" : "negative";
+      const statusLabel = s.disabled
+        ? "Disabled"
+        : !s.hasPassword
+          ? "No password"
+          : s.mustChangePassword
+            ? "Temp password"
+            : "Active";
+      const toggleLabel = s.disabled ? "Enable" : "Disable";
+      return `<tr>
+        <td class="trader-cell">${escapeHtml(s.name)}</td>
+        <td class="mono">${escapeHtml(s.rollNormalized || s.roll)}</td>
+        <td class="mono">${money(s.portfolioValue)}</td>
+        <td class="mono ${profitClass}">${signedMoney(s.profit)} (${Number(s.profitPct || 0).toFixed(2)}%)</td>
+        <td class="mono">${Number(s.tradesUsed) || 0}/${TRADE_LIMIT}</td>
+        <td>${escapeHtml(statusLabel)}</td>
+        <td style="white-space:nowrap;">
+          <button type="button" class="button button-quiet button-small" data-student-action="reset-password" data-student-id="${escapeHtml(s.id)}">Reset pass</button>
+          <button type="button" class="button button-quiet button-small" data-student-action="toggle-status" data-student-id="${escapeHtml(s.id)}" data-student-disabled="${s.disabled ? "1" : "0"}">${toggleLabel}</button>
+        </td>
+      </tr>`;
+    }).join("");
+  } catch (error) {
+    if (empty) {
+      empty.hidden = false;
+      empty.textContent = error.message || "Could not load student accounts.";
+    }
+  }
+}
+
+async function createStudentAccount(event) {
+  event.preventDefault();
+  if (!ApiClient.enabled) {
+    toast("Server connection is required to create student accounts.", "error");
+    return;
+  }
+  const name = $("#new-student-name")?.value.trim() || "";
+  const team = $("#new-student-team")?.value.trim() || "Solo";
+  const roll = $("#new-student-roll")?.value.trim() || "";
+  const tempPassword = $("#new-student-password")?.value || "";
+  const btn = $("#create-student-btn");
+  if (btn) btn.disabled = true;
+  try {
+    const res = await ApiClient.createStudent({ name, team, roll, tempPassword });
+    $("#admin-create-student-form")?.reset();
+    toast(`Created account for ${res.student.name} (${res.student.rollNormalized}).`);
+    await loadAdminStudents();
+  } catch (error) {
+    toast(error.message || "Could not create student account.", "error");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function handleAdminStudentAction(event) {
+  const btn = event.target.closest("[data-student-action]");
+  if (!btn) return;
+  const action = btn.dataset.studentAction;
+  const id = btn.dataset.studentId;
+  if (!id) return;
+  if (action === "reset-password") {
+    const tempPassword = window.prompt("Enter a new temporary password (min 6 characters):");
+    if (!tempPassword) return;
+    try {
+      const res = await ApiClient.resetStudentPassword(id, tempPassword);
+      toast(`Password reset for ${res.student.name}. They must change it on next login.`);
+      await loadAdminStudents();
+    } catch (error) {
+      toast(error.message || "Could not reset password.", "error");
+    }
+  } else if (action === "toggle-status") {
+    const currentlyDisabled = btn.dataset.studentDisabled === "1";
+    try {
+      const res = await ApiClient.setStudentDisabled(id, !currentlyDisabled);
+      toast(`${res.student.name} is now ${res.student.disabled ? "disabled" : "enabled"}.`);
+      await loadAdminStudents();
+    } catch (error) {
+      toast(error.message || "Could not update student status.", "error");
+    }
+  }
 }
 
 function openAdminInCurrentTab(message) {

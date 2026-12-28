@@ -3,3 +3,6 @@ data/app.db
 data/app.db-shm
 data/app.db-wal
 .DS_Store
+serviceAccountKey.json
+*-firebase-adminsdk-*.json
+.env

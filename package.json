@@ -33,6 +33,7 @@
     "fastq": "^1.20.3",
     "fill-range": "^7.1.1",
     "firebase": "^13.5.1",
+    "firebase-admin": "^14.7.0",
     "fraction.js": "^4.3.7",
     "fsevents": "^2.3.3",
     "function-bind": "^1.1.2",
