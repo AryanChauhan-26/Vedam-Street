@@ -33,6 +33,10 @@ function migrate() {
       name TEXT NOT NULL,
       team TEXT NOT NULL,
       roll TEXT NOT NULL,
+      roll_normalized TEXT,
+      password_hash TEXT,
+      must_change_password INTEGER NOT NULL DEFAULT 0,
+      disabled INTEGER NOT NULL DEFAULT 0,
       data TEXT NOT NULL,
       token_hash TEXT,
       created_at INTEGER NOT NULL
@@ -52,6 +56,15 @@ function migrate() {
     );
     CREATE INDEX IF NOT EXISTS idx_results_profit ON results (profit_pct DESC);
   `);
+
+  // Non-destructive column migration for existing SQLite databases.
+  const traderCols = new Set(db.prepare("PRAGMA table_info(traders)").all().map((c) => c.name));
+  if (!traderCols.has("roll_normalized")) db.exec("ALTER TABLE traders ADD COLUMN roll_normalized TEXT");
+  if (!traderCols.has("password_hash")) db.exec("ALTER TABLE traders ADD COLUMN password_hash TEXT");
+  if (!traderCols.has("must_change_password")) db.exec("ALTER TABLE traders ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0");
+  if (!traderCols.has("disabled")) db.exec("ALTER TABLE traders ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0");
+  db.exec("UPDATE traders SET roll_normalized = UPPER(REPLACE(TRIM(roll), ' ', '')) WHERE roll_normalized IS NULL AND roll != ''");
+  db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_traders_roll_norm ON traders (roll_normalized) WHERE roll_normalized IS NOT NULL AND roll_normalized != ''");
 
   // One-time import of the legacy JSON state file.
   const metaImported = db.prepare("SELECT value FROM meta WHERE key = 'legacy_imported'").get();
@@ -142,20 +155,72 @@ function loadResults() {
 }
 
 function saveTrader(trader, tokenHash = null) {
+  const rollNormalized = String(trader.rollNormalized || trader.roll || "").trim().toUpperCase().replace(/\s+/g, "");
+  const cleanData = { ...trader, rollNormalized };
+  delete cleanData.passwordHash;
+  delete cleanData.password;
+  delete cleanData.tempPassword;
   getDb().prepare(`
-    INSERT INTO traders (id, name, team, roll, data, token_hash, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO traders (id, name, team, roll, roll_normalized, must_change_password, disabled, data, token_hash, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       name = excluded.name,
       team = excluded.team,
       roll = excluded.roll,
+      roll_normalized = excluded.roll_normalized,
+      must_change_password = excluded.must_change_password,
+      disabled = excluded.disabled,
       data = excluded.data,
       token_hash = COALESCE(excluded.token_hash, traders.token_hash),
       created_at = excluded.created_at
   `).run(
-    trader.id, trader.name || "", trader.team || "", trader.roll || "",
-    JSON.stringify(trader), tokenHash, trader.createdAt || Date.now()
+    trader.id,
+    trader.name || "",
+    trader.team || "",
+    trader.roll || "",
+    rollNormalized,
+    trader.mustChangePassword ? 1 : 0,
+    trader.disabled ? 1 : 0,
+    JSON.stringify(cleanData),
+    tokenHash,
+    trader.createdAt || Date.now()
   );
+}
+
+function getTraderAuthByRoll(rollNormalized) {
+  return getDb().prepare(`
+    SELECT id, roll_normalized, password_hash, must_change_password, disabled, token_hash
+    FROM traders
+    WHERE roll_normalized = ?
+  `).get(rollNormalized) || null;
+}
+
+function getTraderAuthById(traderId) {
+  return getDb().prepare(`
+    SELECT id, roll_normalized, password_hash, must_change_password, disabled, token_hash
+    FROM traders
+    WHERE id = ?
+  `).get(traderId) || null;
+}
+
+function setTraderPassword(traderId, passwordHash, mustChangePassword) {
+  getDb().prepare(`
+    UPDATE traders
+    SET password_hash = ?, must_change_password = ?
+    WHERE id = ?
+  `).run(passwordHash, mustChangePassword ? 1 : 0, traderId);
+}
+
+function setTraderDisabled(traderId, disabled) {
+  getDb().prepare(`
+    UPDATE traders
+    SET disabled = ?, token_hash = CASE WHEN ? = 1 THEN NULL ELSE token_hash END
+    WHERE id = ?
+  `).run(disabled ? 1 : 0, disabled ? 1 : 0, traderId);
+}
+
+function clearTraderToken(traderId) {
+  getDb().prepare("UPDATE traders SET token_hash = NULL WHERE id = ?").run(traderId);
 }
 
 function saveResult(result) {
@@ -228,6 +293,11 @@ module.exports = {
   deleteAllTradersAndResults,
   getTraderTokenHash,
   setTraderTokenHash,
+  clearTraderToken,
+  getTraderAuthByRoll,
+  getTraderAuthById,
+  setTraderPassword,
+  setTraderDisabled,
   getMetaRaw,
   setMetaRaw,
   close

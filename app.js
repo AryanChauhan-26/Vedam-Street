@@ -109,7 +109,12 @@ function showScreen(name) {
     link.classList.toggle("active", link.dataset.screen === name);
   });
   if (name === "leaderboard") renderLeaderboard();
-  if (name === "admin") renderAdmin();
+  if (name === "admin") {
+    renderAdmin();
+    if (typeof startAdminLeaderboardPolling === "function") startAdminLeaderboardPolling();
+  } else if (typeof stopAdminLeaderboardPolling === "function") {
+    stopAdminLeaderboardPolling();
+  }
   if (name === "trading") renderTrading();
   if (name === "winner") renderWinner();
   if (name === "landing") renderMarketTicker();
@@ -1206,83 +1211,86 @@ function renderTrading() {
   renderHistory();
   renderActiveChart();
 }
+let pendingTempPassword = "";
+
 async function registerTrader() {
-  const name = $("#trader-name").value.trim();
-  const team = $("#team-name").value.trim();
-  const roll = $("#roll-number").value.trim();
-  if (!name || !team || !roll) { toast("Please complete all registration fields.", "error"); return; }
-  if (ApiClient.enabled) {
-    const btn = $("#register-trader");
-    if (btn) btn.disabled = true;
-    try {
-      const res = await ApiClient.register({ name, team, roll });
-      applyServerStateSnapshot(res.state);
-      syncLocalTrader(res.trader);
-      activeTraderId = res.trader.id;
-      localStorage.setItem(STORAGE_KEY + "_activeTrader", activeTraderId);
-      saveState();
-      rebuildEngines();
-      toast(`Welcome to the street, ${name}.`);
-      showScreen("trading");
-    } catch (error) {
-      toast(error.message || "Could not register trader.", "error");
-    } finally {
-      if (btn) btn.disabled = false;
-    }
+  toast("Self-registration is disabled. Ask an admin to create your student account.", "error");
+}
+
+function setAuthMode() {
+  authMode = "login";
+}
+
+function openChangePasswordModal() {
+  const err = $("#change-password-error");
+  if (err) { err.hidden = true; err.textContent = ""; }
+  const nextInput = $("#new-trader-password");
+  const confirmInput = $("#confirm-trader-password");
+  if (nextInput) nextInput.value = "";
+  if (confirmInput) confirmInput.value = "";
+  const modal = $("#change-password-modal");
+  if (modal) modal.hidden = false;
+  nextInput?.focus();
+}
+
+function closeChangePasswordModal() {
+  const modal = $("#change-password-modal");
+  if (modal) modal.hidden = true;
+  pendingTempPassword = "";
+}
+
+async function submitPasswordChange(event) {
+  event.preventDefault();
+  const nextPass = $("#new-trader-password")?.value || "";
+  const confirmPass = $("#confirm-trader-password")?.value || "";
+  const err = $("#change-password-error");
+  if (nextPass.length < 6) {
+    if (err) { err.textContent = "Password must be at least 6 characters."; err.hidden = false; }
     return;
   }
-  if (state.traders.some((trader) => trader.name.toLocaleLowerCase() === name.toLocaleLowerCase())) {
-    toast("That trader name is already registered on this device.", "error"); return;
+  if (nextPass !== confirmPass) {
+    if (err) { err.textContent = "Passwords do not match."; err.hidden = false; }
+    return;
   }
-  const trader = {
-    id: randomId(), name, team, roll, cash: STARTING_CASH, tradeCount: 0,
-    holdings: Object.fromEntries(Object.keys(COINS).map((coin) => [coin, { qty: 0, costBasis: 0 }])),
-    shorts: {},
-    history: [], openPosition: null, createdAt: Date.now()
-  };
-  state.traders.push(trader);
-  activeTraderId = trader.id;
-  localStorage.setItem(STORAGE_KEY + "_activeTrader", activeTraderId);
-  try { saveState(); } catch (_) { state.traders = state.traders.filter((item) => item.id !== trader.id); return; }
-  rebuildEngines();
-  toast(`Welcome to the street, ${name}.`);
-  showScreen("trading");
-}
-function setAuthMode(mode) {
-  authMode = mode === "login" ? "login" : "register";
-  const btn = $("#register-trader");
-  const toggle = $("#toggle-auth-mode");
-  const hint = $("#auth-mode-hint");
-  if (btn) btn.innerHTML = authMode === "login"
-    ? `Log in to the trading floor <span>→</span>`
-    : `Join the trading floor <span>→</span>`;
-  if (toggle) toggle.textContent = authMode === "login"
-    ? "New here? Register instead"
-    : "Already registered? Log in";
-  if (hint) hint.textContent = authMode === "login"
-    ? "Log in with your trader name and Vedam roll number to resume your account."
-    : "By joining, you agree to trade smart. Virtual USDT only.";
-  const teamInput = $("#team-name");
-  const teamLabel = document.querySelector('label[for="team-name"]');
-  if (teamInput) teamInput.hidden = authMode === "login";
-  if (teamLabel) teamLabel.hidden = authMode === "login";
+  const btn = $("#save-new-password-btn");
+  if (btn) btn.disabled = true;
+  try {
+    const res = await ApiClient.changeTraderPassword(activeTraderId, pendingTempPassword, nextPass);
+    if (res?.trader) syncLocalTrader(res.trader);
+    closeChangePasswordModal();
+    rebuildEngines();
+    toast("Password updated. Welcome to the trading floor!");
+    showScreen("trading");
+  } catch (error) {
+    if (err) { err.textContent = error.message || "Could not update password."; err.hidden = false; }
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 
 async function loginTrader() {
-  const name = $("#trader-name").value.trim();
-  const team = $("#team-name").value.trim();
-  const roll = $("#roll-number").value.trim();
-  if (!name || !roll) { toast("Enter your trader name and roll number to log in.", "error"); return; }
+  const roll = $("#roll-number")?.value.trim() || "";
+  const password = $("#trader-password")?.value || "";
+  if (!roll || !password) {
+    toast("Enter your roll number and password to log in.", "error");
+    return;
+  }
   if (ApiClient.enabled) {
     const btn = $("#register-trader");
     if (btn) btn.disabled = true;
     try {
-      const res = await ApiClient.traderLogin({ name, team, roll });
+      const res = await ApiClient.traderLogin({ roll, password });
       applyServerStateSnapshot(res.state);
       syncLocalTrader(res.trader);
       activeTraderId = res.trader.id;
       localStorage.setItem(STORAGE_KEY + "_activeTrader", activeTraderId);
       saveState();
+      if ($("#trader-password")) $("#trader-password").value = "";
+      if (res.mustChangePassword) {
+        pendingTempPassword = password;
+        openChangePasswordModal();
+        return;
+      }
       rebuildEngines();
       toast(`Welcome back, ${res.trader.name}.`);
       showScreen("trading");
@@ -1293,17 +1301,7 @@ async function loginTrader() {
     }
     return;
   }
-  const trader = state.traders.find((item) =>
-    item.name.toLocaleLowerCase() === name.toLocaleLowerCase() &&
-    String(item.roll || "").toLocaleLowerCase() === roll.toLocaleLowerCase()
-  );
-  if (!trader) { toast("No trader found with that name and roll number.", "error"); return; }
-  activeTraderId = trader.id;
-  localStorage.setItem(STORAGE_KEY + "_activeTrader", activeTraderId);
-  saveState();
-  rebuildEngines();
-  toast(`Welcome back, ${trader.name}.`);
-  showScreen("trading");
+  toast("Server connection is required for roll number & password login.", "error");
 }
 
 function setSide(side) {
@@ -1591,8 +1589,12 @@ async function commitOrder() {
   if (ApiClient.enabled) {
     try {
       const intent = orderIntent;
+      if (!intent.idempotencyKey) {
+        intent.idempotencyKey = `ord-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+      }
       const res = await ApiClient.trade({
         traderId: activeTraderId,
+        idempotencyKey: intent.idempotencyKey,
         side: intent.side,
         coin: intent.coin,
         amount: intent.amount,
@@ -1908,8 +1910,14 @@ function initialize() {
   $("#enter-street")?.addEventListener("click", enterFloor);
   $("#home-join-btn")?.addEventListener("click", enterFloor);
   $("#login-btn")?.addEventListener("click", showLogin);
-  $("#register-trader").addEventListener("click", () => (authMode === "login" ? loginTrader() : registerTrader()));
-  $("#toggle-auth-mode")?.addEventListener("click", () => setAuthMode(authMode === "login" ? "register" : "login"));
+  $("#register-trader").addEventListener("click", loginTrader);
+  $("#trader-password")?.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") loginTrader();
+  });
+  $("#change-password-form")?.addEventListener("submit", submitPasswordChange);
+  $("#admin-create-student-form")?.addEventListener("submit", createStudentAccount);
+  $("#refresh-students-btn")?.addEventListener("click", loadAdminStudents);
+  $("#admin-students-body")?.addEventListener("click", handleAdminStudentAction);
   $("#admin-access").addEventListener("click", openAdminLogin);
   $("#admin-login-form").addEventListener("submit", adminAccess);
   $("#cancel-admin-login").addEventListener("click", closeAdminLogin);

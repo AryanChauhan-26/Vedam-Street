@@ -80,6 +80,7 @@ const ApiClient = {
       } catch (_) {}
     }
     if (traderId) {
+      headers["x-trader-id"] = traderId;
       const token = this.traderTokenFor(traderId);
       if (token) headers["x-trader-token"] = token;
     }
@@ -141,6 +142,49 @@ const ApiClient = {
         }
         return data;
       });
+  },
+
+  changeTraderPassword(traderId, currentPassword, newPassword) {
+    return this.request("/api/auth/trader/change-password", {
+      method: "POST",
+      body: JSON.stringify({ traderId, currentPassword, newPassword })
+    });
+  },
+
+  traderLogout(traderId) {
+    return this.request("/api/auth/trader/logout", {
+      method: "POST",
+      body: JSON.stringify({ traderId })
+    }).catch(() => ({ ok: true }));
+  },
+
+  getAdminLeaderboard() {
+    return this.request("/api/admin/leaderboard");
+  },
+
+  listStudents() {
+    return this.request("/api/admin/students");
+  },
+
+  createStudent(payload) {
+    return this.request("/api/admin/students", {
+      method: "POST",
+      body: JSON.stringify(payload)
+    });
+  },
+
+  resetStudentPassword(id, tempPassword) {
+    return this.request(`/api/admin/students/${encodeURIComponent(id)}/reset-password`, {
+      method: "POST",
+      body: JSON.stringify({ tempPassword })
+    });
+  },
+
+  setStudentDisabled(id, disabled) {
+    return this.request(`/api/admin/students/${encodeURIComponent(id)}/status`, {
+      method: "POST",
+      body: JSON.stringify({ disabled: Boolean(disabled) })
+    });
   },
 
   trade(payload) {
